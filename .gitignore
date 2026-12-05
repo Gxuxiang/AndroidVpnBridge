@@ -1,0 +1,16 @@
+/release/
+**/bin/
+**/obj/
+**/__pycache__/
+.vs/
+*.user
+*.apk
+*.jks
+*.keystore
+*.pfx
+*.p12
+*.log
+AndroidVpnBridge-data/
+proxy-recovery.json
+proxy-apps.txt
+vpn-app.txt
