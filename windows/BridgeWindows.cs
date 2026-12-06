@@ -3,6 +3,7 @@ namespace AndroidVpnBridge;
 internal sealed class BridgeWindows : ApplicationContext
 {
     private readonly Dictionary<string, MainWindow> windows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> reopenAfterClose = new(StringComparer.OrdinalIgnoreCase);
 
     internal BridgeWindows() => Open(BridgeProfile.Default);
 
@@ -10,6 +11,11 @@ internal sealed class BridgeWindows : ApplicationContext
     {
         if (windows.TryGetValue(profile.AvdName, out var existing))
         {
+            if (existing.IsClosing)
+            {
+                reopenAfterClose.Add(profile.AvdName);
+                if (!existing.Visible) existing.Show();
+            }
             if (existing.WindowState == FormWindowState.Minimized) existing.WindowState = FormWindowState.Normal;
             existing.Activate();
             return;
@@ -20,6 +26,7 @@ internal sealed class BridgeWindows : ApplicationContext
         window.FormClosed += (_, _) =>
         {
             windows.Remove(profile.AvdName);
+            if (reopenAfterClose.Remove(profile.AvdName)) Open(profile);
             if (windows.Count == 0) ExitThread();
         };
         window.Show();

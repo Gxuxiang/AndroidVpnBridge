@@ -296,7 +296,11 @@ internal sealed partial class AndroidRuntime(BridgeProfile profile) : IAsyncDisp
             info.CreateNoWindow = false;
             using var process = Process.Start(info) ?? throw new IOException("无法打开 Android SDK 安装窗口。");
             try { await process.WaitForExitAsync(token); }
-            catch (OperationCanceledException) { ChildProcess.Stop(process, true); throw; }
+            catch (OperationCanceledException)
+            {
+                await Task.Run(() => ChildProcess.Stop(process, true));
+                throw;
+            }
             if (process.ExitCode != 0 || !SdkReady)
                 throw new IOException("Android SDK 尚未安装完成。请重试并检查安装窗口内的许可或下载提示。");
         }
@@ -433,14 +437,16 @@ internal sealed partial class AndroidRuntime(BridgeProfile profile) : IAsyncDisp
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => new(Task.Run(DisposeOnWorker));
+
+    private async Task DisposeOnWorker()
     {
         try { await StopDevice(); }
         finally
         {
+            ProxyPort = 0;
             lock (ConsolePorts) ConsolePorts.Remove(consolePort);
             emulatorLog?.Dispose();
-            ProxyPort = 0;
         }
     }
 
@@ -452,15 +458,19 @@ internal sealed partial class AndroidRuntime(BridgeProfile profile) : IAsyncDisp
             if (ProxyPort != 0)
                 await IgnoreFailure(() => Device(["forward", "--remove", $"tcp:{ProxyPort}"], timeout.Token));
             await IgnoreFailure(() => Device(["shell", "am", "force-stop", Agent], timeout.Token));
-            if (emulator != null && !emulator.HasExited)
+            if (emulator is { HasExited: false })
                 await IgnoreFailure(() => Device(["emu", "kill"], timeout.Token));
         }
         if (emulator != null)
         {
             using (emulator)
             {
-                try { await emulator.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)); }
-                catch (TimeoutException) { ChildProcess.Stop(emulator, true); }
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(22));
+                try { await emulator.WaitForExitAsync(timeout.Token); }
+                catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+                {
+                    ChildProcess.Stop(emulator, true);
+                }
             }
         }
     }

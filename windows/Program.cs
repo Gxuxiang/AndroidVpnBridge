@@ -13,7 +13,7 @@ internal static class Program
         {
             if (!mutex.WaitOne(0))
             {
-                MessageBox.Show("安卓 VPN 桥接已在运行。换用新版时，请先关闭旧窗口。",
+                MessageBox.Show("安卓 VPN 桥接正在运行。若刚关闭窗口，请等模拟器退出后再打开。",
                     "Android VPN Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }

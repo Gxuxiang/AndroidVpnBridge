@@ -31,6 +31,7 @@ internal sealed class MainWindow : Form
     private bool closeApproved;
     private bool? available;
     private string importedAppsStatus = "";
+    internal bool IsClosing => closing;
     private string ChosenApp => profile.FilePath("vpn-app.txt");
     private string ChosenWindowsApp => profile.FilePath("windows-app.txt");
 
@@ -226,8 +227,12 @@ internal sealed class MainWindow : Form
         catch (OperationCanceledException) when (closing) { }
         catch (Exception error)
         {
-            status.Text = error.Message;
-            if (!closing) MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!closing)
+            {
+                status.Text = error.Message;
+                MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else System.Diagnostics.Trace.TraceWarning(error.Message);
         }
         finally
         {
@@ -280,7 +285,7 @@ internal sealed class MainWindow : Form
 
     private void ReportStartup(string message)
     {
-        status.Text = message;
+        if (!closing) status.Text = message;
         try
         {
             File.AppendAllText(profile.FilePath("setup.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}");
@@ -352,7 +357,8 @@ internal sealed class MainWindow : Form
 
     private async Task Connect(CancellationToken token)
     {
-        guard = await ProxyGuard.Start(runtime!.ProxyPort, token);
+        int port = runtime!.ProxyPort;
+        guard = await Task.Run(() => ProxyGuard.Start(port, token), token);
     }
 
     private async Task Restore()
@@ -360,7 +366,7 @@ internal sealed class MainWindow : Form
         if (guard == null) return;
         ProxyGuard session = guard;
         guard = null;
-        await session.DisposeAsync();
+        await Task.Run(async () => await session.DisposeAsync());
     }
 
     private async Task Poll()
@@ -369,10 +375,10 @@ internal sealed class MainWindow : Form
         try
         {
             available = await runtime!.CheckProxy(lifetime.Token);
-            UpdateStatus();
+            if (!closing) UpdateStatus();
         }
         catch (OperationCanceledException) when (closing) { }
-        catch (Exception error) { status.Text = error.Message; }
+        catch (Exception error) { if (!closing) status.Text = error.Message; }
         UpdateControls();
     }
 
@@ -441,14 +447,23 @@ internal sealed class MainWindow : Form
         if (closing) return;
         closing = true;
         monitor.Stop();
-        lifetime.Cancel();
         status.Text = guard != null ? "正在恢复 Windows 代理并关闭模拟器…" : "正在关闭此配置的模拟器…";
         UpdateControls();
+        if (guard == null) Hide();
+
+        // Return to the window message loop before cancellation and native process cleanup.
+        await Task.Yield();
+        try
+        {
+            await Task.WhenAll(lifetime.CancelAsync(), command ?? Task.CompletedTask, poll ?? Task.CompletedTask);
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.TraceWarning(error.Message);
+        }
 
         try
         {
-            if (command != null) await command;
-            if (poll != null) await poll;
             await Restore();
         }
         catch (Exception error)
@@ -465,7 +480,7 @@ internal sealed class MainWindow : Form
             monitor.Dispose();
             lifetime.Dispose();
             closeApproved = true;
-            BeginInvoke(Close);
+            if (!IsDisposed) Close();
         }
     }
 }
