@@ -14,6 +14,17 @@ internal sealed record ProxyApplication(string Executable)
 
     internal bool RunsInTerminal => FileName == "codex.exe";
     internal bool IsChatGptDesktop => FileName == "chatgpt.exe";
+    internal bool UsesChromiumProxy => IsChatGptDesktop || FileName == "antigravity.exe";
+    internal bool IsStoreChatGptDesktop
+    {
+        get
+        {
+            if (!IsChatGptDesktop || !Path.IsPathFullyQualified(Executable)) return false;
+            string? package = Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(Executable)));
+            return package != null && package.StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) &&
+                package.EndsWith("_2p2nqsd0c76g0", StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     public string Label => FileName switch
     {
@@ -22,10 +33,34 @@ internal sealed record ProxyApplication(string Executable)
         "firefox.exe" => "Mozilla Firefox",
         "codex.exe" => "Codex CLI",
         "chatgpt.exe" => "ChatGPT 桌面端",
+        "antigravity.exe" => "Antigravity",
         _ => Path.GetFileName(Executable)
     };
 
-    internal ProcessStartInfo CreateStartInfo(int port)
+    internal async Task<ProxyApplication> ResolveForLaunch(CancellationToken token)
+    {
+        if (!IsStoreChatGptDesktop) return this;
+
+        string shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+            @"WindowsPowerShell\v1.0\powershell.exe");
+        const string script = """
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8
+            Get-AppxPackage -Name 'OpenAI.Codex' |
+                Where-Object PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' |
+                Sort-Object Version -Descending |
+                Select-Object -First 1 -ExpandProperty InstallLocation
+            """;
+        var info = ChildProcess.Create(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]);
+        info.StandardOutputEncoding = Encoding.UTF8;
+        string folder = await ChildProcess.Run(info, token);
+        string executable = Path.Combine(folder, "app", "ChatGPT.exe");
+        if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
+            throw new IOException("找不到 Windows 当前注册的 ChatGPT 桌面端。");
+        return new ProxyApplication(executable);
+    }
+
+    internal ProcessStartInfo CreateStartInfo(int port, BridgeProfile profile)
     {
         if (port is < 1024 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
         if (!File.Exists(Executable)) throw new FileNotFoundException("找不到选中的应用。", Executable);
@@ -42,12 +77,12 @@ internal sealed record ProxyApplication(string Executable)
         {
             // Use another profile when the port changes so an old browser process cannot reuse its old proxy.
             string id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Executable.ToUpperInvariant())))[..16];
-            string profile = Path.Combine(Paths.File("proxy-browser-profiles"), id, number);
-            Directory.CreateDirectory(profile);
+            string browserHome = Path.Combine(profile.FilePath("proxy-browser-profiles"), id, number);
+            Directory.CreateDirectory(browserHome);
 
             if (FileName == "firefox.exe")
             {
-                File.WriteAllText(Path.Combine(profile, "user.js"), $$"""
+                File.WriteAllText(Path.Combine(browserHome, "user.js"), $$"""
                     user_pref("network.proxy.type", 1);
                     user_pref("network.proxy.http", "127.0.0.1");
                     user_pref("network.proxy.http_port", {{number}});
@@ -57,12 +92,12 @@ internal sealed record ProxyApplication(string Executable)
                     """);
                 info.ArgumentList.Add("-no-remote");
                 info.ArgumentList.Add("-profile");
-                info.ArgumentList.Add(profile);
+                info.ArgumentList.Add(browserHome);
                 info.ArgumentList.Add("-new-window");
             }
             else
             {
-                info.ArgumentList.Add("--user-data-dir=" + profile);
+                info.ArgumentList.Add("--user-data-dir=" + browserHome);
                 info.ArgumentList.Add("--proxy-server=" + proxy);
                 info.ArgumentList.Add("--no-first-run");
                 info.ArgumentList.Add("--no-default-browser-check");
@@ -76,8 +111,16 @@ internal sealed record ProxyApplication(string Executable)
             info.Environment["HTTP_PROXY"] = proxy;
             info.Environment["HTTPS_PROXY"] = proxy;
             info.Environment["NO_PROXY"] = "localhost,127.0.0.1,::1";
-            if (IsChatGptDesktop)
+            if (UsesChromiumProxy)
                 info.ArgumentList.Add("--proxy-server=" + proxy);
+            if (IsStoreChatGptDesktop)
+            {
+                // Starting the Store executable directly can leave its package runtime unresolved.
+                string bundledCodex = Path.Combine(info.WorkingDirectory, "resources", "codex.exe");
+                if (!File.Exists(bundledCodex))
+                    throw new IOException("当前 ChatGPT 桌面端安装中找不到 Codex 后台程序。");
+                info.Environment["CODEX_CLI_PATH"] = bundledCodex;
+            }
         }
 
         return info;
@@ -115,19 +158,20 @@ internal static class ProxyApplications
 {
     private static string SavedApps => Paths.File("proxy-apps.txt");
 
-    private static readonly (string Exe, string RelativePath)[] Browsers =
+    private static readonly (string Exe, string RelativePath)[] KnownApps =
     [
         ("chrome.exe", @"Google\Chrome\Application\chrome.exe"),
         ("msedge.exe", @"Microsoft\Edge\Application\msedge.exe"),
-        ("firefox.exe", @"Mozilla Firefox\firefox.exe")
+        ("firefox.exe", @"Mozilla Firefox\firefox.exe"),
+        ("antigravity.exe", @"Antigravity\Antigravity.exe")
     ];
 
     internal static ProxyApplication[] Load()
     {
         var paths = new List<string>();
-        foreach (var (exe, relativePath) in Browsers)
+        foreach (var (exe, relativePath) in KnownApps)
         {
-            string? found = BrowserPaths(exe, relativePath).FirstOrDefault(File.Exists);
+            string? found = ApplicationPaths(exe, relativePath).FirstOrDefault(File.Exists);
             if (found != null) paths.Add(found);
         }
 
@@ -147,13 +191,14 @@ internal static class ProxyApplications
     private static string[] ReadSaved()
     {
         if (!File.Exists(SavedApps)) return [];
-        return File.ReadAllLines(SavedApps).Where(IsApplication).ToArray();
+        return File.ReadAllLines(SavedApps)
+            .Where(path => IsApplication(path) || new ProxyApplication(path).IsStoreChatGptDesktop).ToArray();
     }
 
     private static bool IsApplication(string path) => Path.IsPathFullyQualified(path) &&
         string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(path);
 
-    private static IEnumerable<string> BrowserPaths(string exe, string relativePath)
+    private static IEnumerable<string> ApplicationPaths(string exe, string relativePath)
     {
         string? registered = Registry.GetValue(
             $@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}", "", null) as string
@@ -165,5 +210,7 @@ internal static class ProxyApplications
         yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), relativePath);
         yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), relativePath);
         yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), relativePath);
+        yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", relativePath);
     }
 }

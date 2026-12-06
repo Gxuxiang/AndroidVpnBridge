@@ -8,9 +8,8 @@ using System.Text.RegularExpressions;
 
 namespace AndroidVpnBridge;
 
-internal sealed class AndroidRuntime : IAsyncDisposable
+internal sealed partial class AndroidRuntime(BridgeProfile profile) : IAsyncDisposable
 {
-    private const string Avd = "AndroidVpnBridge";
     private const string Agent = "local.androidvpnbridge.agent";
     private const string Image = "system-images;android-35;google_apis_playstore;x86_64";
     private const string ToolsUrl =
@@ -20,15 +19,19 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         "https://download.visualstudio.microsoft.com/download/pr/8655481c-e073-4a0f-9299-24a100f77097/b06c72832c1cb5c16bd85a1fba2c309d/microsoft-jdk-21.0.13.1-windows-x64.zip";
     private const string JdkDigest = "206e1fff36e6651cf3317901f185b66e755b4a4cbac916260b3595444deb5452";
     private static readonly string Sdk = Paths.File("sdk");
-    private static readonly string AvdHome = Paths.File("avd");
-    private static readonly string UserHome = Paths.File("android");
-    private static readonly string Temp = Paths.File("temp");
+    private static readonly SemaphoreSlim SetupGate = new(1);
+    private static readonly SemaphoreSlim ForwardGate = new(1);
+    private static readonly HashSet<int> ConsolePorts = [];
+    private string Avd => profile.AvdName;
+    private string AvdHome => profile.FilePath("avd");
+    private string UserHome => profile.FilePath("android");
+    private string Temp => profile.FilePath("temp");
     private static string Cli => Path.Combine(Sdk, "cmdline-tools", "bridge");
     private static string Emulator => Path.Combine(Sdk, "emulator", "emulator.exe");
     private static string Adb => Path.Combine(Sdk, "platform-tools", "adb.exe");
-    private static string AvdDescriptor => Path.Combine(AvdHome, Avd + ".ini");
+    private string AvdDescriptor => Path.Combine(AvdHome, Avd + ".ini");
 
-    private static bool HasAvd
+    private bool HasAvd
     {
         get
         {
@@ -45,19 +48,24 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         ? Directory.EnumerateDirectories(Paths.File("jdk")).Select(dir => Path.Combine(dir, "bin", "java.exe"))
             .FirstOrDefault(File.Exists)
         : null;
-    internal static bool ReadyToBoot => File.Exists(Emulator) && File.Exists(Adb) && File.Exists(ImageBinary) &&
-        HasAvd;
+    internal static bool SdkReady => File.Exists(Emulator) && File.Exists(Adb) && File.Exists(ImageBinary);
 
     private Process? emulator;
     private EmulatorLog? emulatorLog;
     private string? serial;
+    private int consolePort;
     internal int ProxyPort { get; private set; }
 
     internal async Task Start(Action<string> progress, CancellationToken token)
     {
         Directory.CreateDirectory(UserHome);
         Directory.CreateDirectory(Temp);
-        if (!ReadyToBoot) await SetUp(progress, token);
+        if (!SdkReady || !HasAvd)
+        {
+            await SetupGate.WaitAsync(token);
+            try { if (!SdkReady || !HasAvd) await SetUp(progress, token); }
+            finally { SetupGate.Release(); }
+        }
 
         using var boot = CancellationTokenSource.CreateLinkedTokenSource(token);
         boot.CancelAfter(TimeSpan.FromMinutes(5));
@@ -89,7 +97,7 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         }
 
         progress("正在安装安卓转发组件…");
-        string agentPath = Paths.File("agent.apk");
+        string agentPath = profile.FilePath("agent.apk");
         await using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("AndroidVpnBridge.agent.apk")
             ?? throw new IOException("EXE 缺少安卓转发组件。"))
         await using (var file = File.Create(agentPath))
@@ -112,9 +120,18 @@ internal sealed class AndroidRuntime : IAsyncDisposable
 
     private async Task<int> StartForward(CancellationToken token)
     {
+        await ForwardGate.WaitAsync(token);
+        try { return await AllocateForward(token); }
+        finally { ForwardGate.Release(); }
+    }
+
+    private async Task<int> AllocateForward(CancellationToken token)
+    {
         const string guestPort = "tcp:28180";
-        string portFile = Paths.File("proxy-port.txt");
-        if (File.Exists(portFile) && int.TryParse(File.ReadAllText(portFile), out int saved) && saved is >= 1024 and <= 65535)
+        string portFile = profile.ProxyPortFile;
+        HashSet<int> reserved = profile.OtherProxyPorts();
+        if (File.Exists(portFile) && int.TryParse(File.ReadAllText(portFile), out int saved) &&
+            saved is >= 1024 and <= 65535 && !reserved.Contains(saved))
         {
             string requested = $"tcp:{saved}";
             string rules = await Device(["forward", "--list"], token);
@@ -132,16 +149,28 @@ internal sealed class AndroidRuntime : IAsyncDisposable
             }
         }
 
-        string assigned = await Device(["forward", "tcp:0", guestPort], token);
-        if (!int.TryParse(assigned, out int chosen) || chosen is < 1024 or > 65535)
-            throw new IOException("ADB 未返回有效的本机代理端口。");
-        try { File.WriteAllText(portFile, chosen.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        return chosen;
+        const int firstPort = 53000;
+        const int portCount = 2000;
+        foreach (var listener in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+            reserved.Add(listener.Port);
+        int offset = Random.Shared.Next(portCount);
+        var candidates = Enumerable.Range(0, portCount)
+            .Select(index => firstPort + (offset + index) % portCount)
+            .Where(port => !reserved.Contains(port)).Take(16);
+        foreach (int chosen in candidates)
+        {
+            try { await Device(["forward", "--no-rebind", $"tcp:{chosen}", guestPort], token); }
+            catch (IOException) { continue; }
+
+            // Make the mapping visible to shutdown even if saving the port fails.
+            ProxyPort = chosen;
+            File.WriteAllText(portFile, chosen.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return chosen;
+        }
+        throw new IOException("无法为此配置分配独立的本机代理端口。");
     }
 
-    private async Task EnsureEmulator(CancellationToken token)
+    private async Task<string?> FindEmulator(string avd, CancellationToken token)
     {
         string connected = await RunAdb(["devices"], token);
         foreach (var line in connected.Split('\n'))
@@ -149,11 +178,18 @@ internal sealed class AndroidRuntime : IAsyncDisposable
             var match = Regex.Match(line, @"^(emulator-\d+)\s+device\b");
             if (!match.Success) continue;
             string existing = match.Groups[1].Value;
-            string description = await RunAdb(["-s", existing, "emu", "avd", "name"], token);
-            if (!description.Split('\n').Select(part => part.Trim()).Contains(Avd)) continue;
-            serial = existing;
-            return;
+            string description;
+            try { description = await RunAdb(["-s", existing, "emu", "avd", "name"], token); }
+            catch (IOException) { continue; }
+            if (description.Split('\n', StringSplitOptions.TrimEntries).Contains(avd)) return existing;
         }
+        return null;
+    }
+
+    private async Task EnsureEmulator(CancellationToken token)
+    {
+        serial = await FindEmulator(Avd, token);
+        if (serial != null) return;
 
         string acceleration = await ChildProcess.Run(Configure(Emulator, ["-accel-check"]), token);
         string[] report = acceleration.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
@@ -161,23 +197,27 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         if (startOfReport >= 0 && startOfReport + 1 < report.Length && report[startOfReport + 1] != "0")
             throw new IOException("安卓模拟器无法使用硬件虚拟化。请在 Windows 功能中启用 Windows 虚拟机监控程序平台。\n" + acceleration);
 
-        var endpoints = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
-            .Select(item => item.Port).ToHashSet();
-        int consolePort = Enumerable.Range(0, 16).Select(index => 5554 + index * 2)
-            .FirstOrDefault(port => !endpoints.Contains(port) && !endpoints.Contains(port + 1));
-        if (consolePort == 0) throw new IOException("模拟器端口已全部占用。");
+        lock (ConsolePorts)
+        {
+            var endpoints = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
+                .Select(item => item.Port).ToHashSet();
+            consolePort = Enumerable.Range(0, 16).Select(index => 5554 + index * 2)
+                .FirstOrDefault(port => !ConsolePorts.Contains(port) &&
+                    !endpoints.Contains(port) && !endpoints.Contains(port + 1));
+            if (consolePort == 0) throw new IOException("模拟器端口已全部占用。");
+            ConsolePorts.Add(consolePort);
+        }
 
-        serial = $"emulator-{consolePort}";
         var start = Configure(Emulator, ["-avd", Avd, "-port", consolePort.ToString(), "-no-snapshot",
             "-gpu", "auto", "-memory", "3072", "-netdelay", "none", "-netspeed", "full"]);
         start.RedirectStandardOutput = true;
         start.RedirectStandardError = true;
-        var log = new EmulatorLog(Paths.File("emulator.log"));
+        var log = new EmulatorLog(profile.FilePath("emulator.log"));
         emulatorLog = log;
-        emulator = new Process { StartInfo = start };
+        emulator = Process.Start(start) ?? throw new IOException("无法启动安卓模拟器。");
+        serial = $"emulator-{consolePort}";
         emulator.OutputDataReceived += (_, args) => log.Record(args.Data);
         emulator.ErrorDataReceived += (_, args) => log.Record(args.Data);
-        emulator.Start();
         emulator.BeginOutputReadLine();
         emulator.BeginErrorReadLine();
     }
@@ -236,7 +276,7 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
     }
 
-    private static async Task SetUp(Action<string> progress, CancellationToken token)
+    private async Task SetUp(Action<string> progress, CancellationToken token)
     {
         Directory.CreateDirectory(Sdk);
         Directory.CreateDirectory(AvdHome);
@@ -247,7 +287,7 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         if (!File.Exists(Path.Combine(Cli, "lib", "sdkmanager-classpath.jar")))
             await InstallZip(ToolsUrl, Cli, "cmdline-tools", ToolsDigest, "正在下载 Android 命令行工具", progress, token);
 
-        if (!File.Exists(Adb) || !File.Exists(Emulator) || !File.Exists(ImageBinary))
+        if (!SdkReady)
         {
             progress("正在打开 Android SDK 安装窗口。请在该窗口确认许可，下载进度也会显示在那里。");
             var info = JavaTool("sdkmanager", "com.android.sdklib.tool.sdkmanager.SdkManagerCli",
@@ -257,7 +297,7 @@ internal sealed class AndroidRuntime : IAsyncDisposable
             using var process = Process.Start(info) ?? throw new IOException("无法打开 Android SDK 安装窗口。");
             try { await process.WaitForExitAsync(token); }
             catch (OperationCanceledException) { ChildProcess.Stop(process, true); throw; }
-            if (process.ExitCode != 0 || !File.Exists(Adb) || !File.Exists(Emulator) || !File.Exists(ImageBinary))
+            if (process.ExitCode != 0 || !SdkReady)
                 throw new IOException("Android SDK 尚未安装完成。请重试并检查安装窗口内的许可或下载提示。");
         }
 
@@ -271,13 +311,13 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         }
     }
 
-    private static ProcessStartInfo JavaTool(string tool, string main, string[] arguments) =>
+    private ProcessStartInfo JavaTool(string tool, string main, string[] arguments) =>
         Configure(Java ?? throw new IOException("未找到 Java 运行组件。"),
             ["-Xmx1024m", "-Djava.net.useSystemProxies=true", "-Djava.io.tmpdir=" + Temp,
                 "-Dcom.android.sdkmanager.toolsdir=" + Cli, "-Dcom.android.sdklib.toolsdir=" + Cli,
                 "-classpath", Path.Combine(Cli, "lib", tool + "-classpath.jar"), main, ..arguments]);
 
-    private static ProcessStartInfo Configure(string binary, string[] arguments)
+    private ProcessStartInfo Configure(string binary, string[] arguments)
     {
         var info = ChildProcess.Create(binary, arguments);
         info.Environment["ANDROID_HOME"] = Sdk;
@@ -285,8 +325,9 @@ internal sealed class AndroidRuntime : IAsyncDisposable
         info.Environment["ANDROID_AVD_HOME"] = AvdHome;
         info.Environment["ANDROID_USER_HOME"] = UserHome;
         info.Environment["ANDROID_EMULATOR_HOME"] = UserHome;
-        info.Environment["ANDROID_SDK_HOME"] = Paths.Home;
-        info.Environment["ANDROID_PREFS_ROOT"] = Paths.Home;
+        // The legacy settings roots conflict with ANDROID_USER_HOME in avdmanager.
+        info.Environment.Remove("ANDROID_SDK_HOME");
+        info.Environment.Remove("ANDROID_PREFS_ROOT");
         info.Environment["TMP"] = Temp;
         info.Environment["TEMP"] = Temp;
         return info;
@@ -394,6 +435,17 @@ internal sealed class AndroidRuntime : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        try { await StopDevice(); }
+        finally
+        {
+            lock (ConsolePorts) ConsolePorts.Remove(consolePort);
+            emulatorLog?.Dispose();
+            ProxyPort = 0;
+        }
+    }
+
+    private async Task StopDevice()
+    {
         if (serial != null)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
@@ -411,8 +463,6 @@ internal sealed class AndroidRuntime : IAsyncDisposable
                 catch (TimeoutException) { ChildProcess.Stop(emulator, true); }
             }
         }
-        emulatorLog?.Dispose();
-        ProxyPort = 0;
     }
 
     private static async Task IgnoreFailure(Func<Task> cleanup)
@@ -480,6 +530,6 @@ internal sealed class AndroidRuntime : IAsyncDisposable
     private Task<string> Device(string[] arguments, CancellationToken token) =>
         RunAdb(["-s", serial ?? throw new InvalidOperationException("安卓尚未启动。"), ..arguments], token);
 
-    private static Task<string> RunAdb(string[] arguments, CancellationToken token) =>
+    private Task<string> RunAdb(string[] arguments, CancellationToken token) =>
         ChildProcess.Run(Configure(Adb, arguments), token);
 }

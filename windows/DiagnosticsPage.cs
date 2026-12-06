@@ -9,7 +9,7 @@ internal sealed class DiagnosticsPage : UserControl
     private static readonly Color Ink = Color.FromArgb(27, 45, 62);
     private static readonly Color Muted = Color.FromArgb(79, 98, 113);
     private static readonly Color Background = Color.FromArgb(242, 246, 249);
-    private static string SiteFile => Paths.File("diagnostic-sites.txt");
+    private readonly string siteFile;
     private readonly CancellationToken token;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
     private readonly ListView siteRows = new() { View = View.Details, FullRowSelect = true, MultiSelect = false,
@@ -35,8 +35,9 @@ internal sealed class DiagnosticsPage : UserControl
     private TrafficTotals? last;
     private long lastTime;
 
-    internal DiagnosticsPage(CancellationToken token)
+    internal DiagnosticsPage(BridgeProfile profile, CancellationToken token)
     {
+        siteFile = profile.FilePath("diagnostic-sites.txt");
         this.token = token;
         Dock = DockStyle.Fill;
         BackColor = Background;
@@ -186,8 +187,8 @@ internal sealed class DiagnosticsPage : UserControl
         Insert(new WebsiteTarget("视频分段测试", new Uri("https://media.w3.org/2010/05/sintel/trailer.mp4"), false, true));
         try
         {
-            if (!File.Exists(SiteFile)) return;
-            foreach (string address in File.ReadLines(SiteFile))
+            if (!File.Exists(siteFile)) return;
+            foreach (string address in File.ReadLines(siteFile))
                 if (WebsiteTarget.Parse(address) is Uri uri && !ContainsSite(uri))
                     Insert(new WebsiteTarget(uri.IdnHost, uri, true));
         }
@@ -238,7 +239,7 @@ internal sealed class DiagnosticsPage : UserControl
     {
         try
         {
-            File.WriteAllLines(SiteFile, siteRows.Items.Cast<ListViewItem>()
+            File.WriteAllLines(siteFile, siteRows.Items.Cast<ListViewItem>()
                 .Select(row => (WebsiteTarget)row.Tag!).Where(site => site.Custom).Select(site => site.Address.AbsoluteUri));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)

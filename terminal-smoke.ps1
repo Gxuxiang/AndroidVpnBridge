@@ -12,7 +12,9 @@ $ctor=$type.GetConstructors([Reflection.BindingFlags]'Instance,Public,NonPublic'
 $app=$ctor.Invoke([object[]]@([string]$target))
 $method=$type.GetMethod('CreateStartInfo',[Reflection.BindingFlags]'Instance,NonPublic')
 $env:TERM='dumb'
-$info=$method.Invoke($app,[object[]]@([int]52438))
+$profiles=$library.GetType('AndroidVpnBridge.BridgeProfile',$true)
+$profile=$profiles.GetProperty('Default',[Reflection.BindingFlags]'Static,NonPublic').GetValue($null)
+$info=$method.Invoke($app,[object[]]@([int]52438,$profile))
 $command=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($info.ArgumentList[$info.ArgumentList.Count-1]))
 if($info.Environment.ContainsKey("TERM") -or $command -notmatch "CODEX_EXE --no-daemon"){throw "Incorrect Codex terminal mode or daemon flag"}
 if($info.Environment['HTTPS_PROXY'] -ne 'http://127.0.0.1:52438' -or

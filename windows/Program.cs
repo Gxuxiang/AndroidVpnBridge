@@ -25,7 +25,7 @@ internal static class Program
             Paths.Ensure();
             ApplicationConfiguration.Initialize();
             ProxyGuard.Recover();
-            Application.Run(new MainWindow());
+            Application.Run(new BridgeWindows());
             return 0;
         }
         catch (Exception error)
